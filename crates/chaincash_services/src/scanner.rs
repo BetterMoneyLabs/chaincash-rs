@@ -42,6 +42,8 @@ pub enum ScannerError {
     InvalidTransaction(TxId),
     #[error("Transaction {0} not found")]
     TransactionNotFound(TxId),
+    #[error("Reserve box for note {0:?} not found at TX id: {1}")]
+    ReserveBoxNotFound(TokenId, TxId),
     #[error("Note {0:?} validation failed at TX id: {1}, reserve contract invalid")]
     InvalidReserveBox(TokenId, TxId),
 }
@@ -260,7 +262,7 @@ async fn note_backward_scan(
         };
         let Some((reserve_box, _)) = chain.box_by_id(&reserve_input.box_id, box_index).await?
         else {
-            return Err(ScannerError::InvalidReserveBox(note_token_id, tx.id()));
+            return Err(ScannerError::ReserveBoxNotFound(note_token_id, tx.id()));
         };
         let reserve_box = ReserveBoxSpec::try_from(&reserve_box)?;
         if reserve_box.ergo_box().ergo_tree != *state.compiler.reserve_contract().await? {
@@ -360,7 +362,13 @@ async fn sync_notes_once(
                 }
             }
             Err(e) => {
-                if matches!(e, ScannerError::NodeError(_) | ScannerError::StoreError(_)) {
+                if matches!(
+                    e,
+                    ScannerError::NodeError(_)
+                        | ScannerError::StoreError(_)
+                        | ScannerError::TransactionNotFound(_)
+                        | ScannerError::ReserveBoxNotFound(_, _)
+                ) {
                     completed_pass = false;
                 }
                 warn!(
@@ -962,6 +970,81 @@ mod tests {
 
         sync_notes_once(&state, &[2], &[2, 1]).await.unwrap();
         // Cached parent must remain stored when the pass encounters a transient node error.
+        assert!(state
+            .store
+            .notes()
+            .get_by_box_id(&parent_box.box_id())
+            .unwrap()
+            .is_some());
+    }
+
+    #[tokio::test]
+    async fn sync_notes_once_skips_pruning_when_transaction_lookup_returns_not_found() {
+        let owner = generator();
+        let script = Address::P2Pk(ProveDlog::new(owner.clone()))
+            .script()
+            .unwrap();
+        let note_token_id = TokenId::from(Digest32::from([0x77; 32]));
+        let history = NoteHistory::new();
+        let parent_box = ErgoBox::from_box_candidate(
+            &make_note_candidate(
+                script.clone(),
+                owner.clone(),
+                note_token_id,
+                500,
+                &history,
+                0,
+            ),
+            TxId(Digest32::from([0x71; 32])),
+            0,
+        )
+        .unwrap();
+        let parent_note = Note::new(parent_box.clone(), history.clone()).unwrap();
+        let child_box = ErgoBox::from_box_candidate(
+            &make_note_candidate(script, owner, note_token_id, 500, &history, 0),
+            TxId(Digest32::from([0x72; 32])),
+            0,
+        )
+        .unwrap();
+
+        let scan_boxes_json = serde_json::json!([
+            {
+                "confirmationsNum": 1,
+                "spendingTransaction": null,
+                "spendingHeight": null,
+                "inclusionHeight": 100,
+                "box": child_box
+            }
+        ])
+        .to_string();
+
+        let base_url = spawn_mock_node(move |method, path| {
+            if method == "GET" && path == "/blockchain/indexedHeight" {
+                return (200, r#"{"indexedHeight":100,"fullHeight":100}"#.to_owned());
+            }
+            if method == "GET" && path.starts_with("/scan/unspentBoxes/2") {
+                if path.contains("offset=0") {
+                    return (200, scan_boxes_json.clone());
+                }
+                return (200, "[]".to_owned());
+            }
+            (
+                404,
+                r#"{"error":404,"reason":"not.found","detail":"not found"}"#.to_owned(),
+            )
+        })
+        .await;
+
+        let store = ChainCashStore::open_in_memory().unwrap();
+        store.update().unwrap();
+        store.notes().add_note(&parent_note).unwrap();
+
+        let node = NodeClient::from_url_str(&base_url, "hello".to_owned(), Duration::from_secs(5))
+            .unwrap();
+        let state = ServerState::new(node, "hello", store, vec![]).unwrap();
+
+        sync_notes_once(&state, &[2], &[2, 1]).await.unwrap();
+        // Cached parent must remain stored when the successor's transaction is not yet available.
         assert!(state
             .store
             .notes()
