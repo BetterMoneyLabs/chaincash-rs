@@ -37,24 +37,32 @@ pub struct ChainCashStore {
 
 impl ChainCashStore {
     pub fn open<S: Into<String>>(store_url: S) -> Result<Self, Error> {
+        let store_url = store_url.into();
+        let is_memory = store_url == ":memory:";
+
         #[derive(Debug)]
         struct CustomizedConnection;
         type ConnectionManagerError =
             <ConnectionManager<ConnectionType> as ManageConnection>::Error;
         impl CustomizeConnection<ConnectionType, ConnectionManagerError> for CustomizedConnection {
             fn on_acquire(&self, conn: &mut ConnectionType) -> Result<(), ConnectionManagerError> {
-                conn.batch_execute("PRAGMA foreign_keys=ON; PRAGMA busy_timeout = 1000;")
-                    .map_err(|e| ConnectionManagerError::QueryError(e))?;
+                conn.batch_execute("PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;")
+                    .map_err(ConnectionManagerError::QueryError)?;
                 Ok(())
             }
         }
         let manager = ConnectionManager::<ConnectionType>::new(store_url);
+        let mut builder = Pool::builder().connection_customizer(Box::new(CustomizedConnection));
+        if is_memory {
+            builder = builder.max_size(1);
+        }
 
-        Ok(Self {
-            pool: Pool::builder()
-                .connection_customizer(Box::new(CustomizedConnection))
-                .build(manager)?,
-        })
+        let pool = builder.build(manager)?;
+        if !is_memory {
+            pool.get()?.batch_execute("PRAGMA journal_mode = WAL;")?;
+        }
+
+        Ok(Self { pool })
     }
 
     pub fn open_in_memory() -> Result<Self, Error> {

@@ -5,7 +5,7 @@ port = 8080
 [node]
 url = "http://localhost:9053"
 # hello is the default for nodes
-# in prod this should be set with CHAINCASH_NODE.API_KEY env var
+# in prod this should be set with CHAINCASH__NODE__API_KEY (or CHAINCASH_NODE__API_KEY) env var
 api_key = "hello"
 
 [store]
