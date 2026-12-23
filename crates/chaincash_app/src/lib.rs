@@ -40,11 +40,19 @@ impl ChainCashConfig {
         let c = config::Config::builder()
             .add_source(File::with_name("config/default"))
             .add_source(File::with_name("config/local").required(false))
-            .add_source(Environment::with_prefix("chaincash"))
+            .add_source(environment())
             .build()?;
 
         Ok(c.try_deserialize()?)
     }
+}
+
+/// Environment variables that override the config files, e.g. CHAINCASH_NODE__API_KEY sets
+/// `api_key` in the `node` section
+fn environment() -> Environment {
+    Environment::with_prefix("chaincash")
+        .prefix_separator("_")
+        .separator("__")
 }
 
 /// Facade class encompassing all components that make up the `chaincash` application.
@@ -95,5 +103,24 @@ impl ChainCashApp {
         )?);
         start_scanner(state.clone()).await.unwrap();
         Ok(Server::serve(listener, state).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn environment_variable_sets_the_node_api_key() {
+        // The name with a dot is the one that was documented before
+        for name in ["CHAINCASH_NODE__API_KEY", "CHAINCASH_NODE.API_KEY"] {
+            let variables = HashMap::from([(name.to_owned(), "secret".to_owned())]);
+            let config = config::Config::builder()
+                .add_source(environment().source(Some(variables)))
+                .build()
+                .unwrap();
+            assert_eq!(config.get_string("node.api_key").unwrap(), "secret");
+        }
     }
 }
