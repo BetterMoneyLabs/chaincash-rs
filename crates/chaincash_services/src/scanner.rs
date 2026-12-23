@@ -2,7 +2,7 @@ use std::{borrow::Cow, sync::Arc, time::Duration};
 
 use chaincash_offchain::{
     boxes::{Note, ReserveBoxSpec},
-    note_history::{NoteHistory, NoteHistoryError, OwnershipEntry},
+    note_history::{continues_in_output, NoteHistory, NoteHistoryError, OwnershipEntry},
     oracle::{buyback_nft, oracle_nft},
 };
 use chaincash_store::scans::ScanType;
@@ -229,6 +229,11 @@ async fn note_backward_scan(
             return Err(ScannerError::InvalidReserveBox(note_token_id, tx.id()));
         }
         for input in tx.inputs.iter() {
+            // The transaction can spend several notes with this token, follow the one that became
+            // the current box
+            if !continues_in_output(&input.spending_proof.extension, cur_box.index) {
+                continue;
+            }
             // Without an indexer only boxes tracked by the note scan can be found. Any other input
             // can't be a note box, so skipping it is fine
             let Some((input_box, input_height)) = chain.box_by_id(&input.box_id, box_index).await?
