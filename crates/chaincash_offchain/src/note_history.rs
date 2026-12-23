@@ -151,6 +151,17 @@ impl OwnershipEntry {
     }
 }
 
+/// Returns true if a note spent with this context extension continues in the output at `index`,
+/// either as the recipient's note (variable 0) or as change (variable 4)
+pub fn continues_in_output(context_extension: &ContextExtension, index: u16) -> bool {
+    let output_index = |variable: u8| {
+        let value = context_extension.values.get(&variable)?.clone();
+        u16::try_from(value.try_extract_into::<i8>().ok()?).ok()
+    };
+    // A negative variable 0 means that the note is redeemed, there is no such output then
+    output_index(0).is_some_and(|recipient| recipient == index || output_index(4) == Some(index))
+}
+
 #[derive(Clone)]
 pub struct NoteHistory {
     ownership_entries: Vec<OwnershipEntry>,
@@ -305,7 +316,27 @@ mod test {
     use proptest::collection::vec;
     use proptest::proptest;
 
-    use crate::note_history::{build_prover, NoteHistory, OwnershipEntry, Signature};
+    use crate::note_history::{
+        build_prover, continues_in_output, ContextExtension, NoteHistory, OwnershipEntry, Signature,
+    };
+
+    #[test]
+    fn test_continues_in_output() {
+        let outputs = |variables: &[(u8, i8)]| {
+            let mut extension = ContextExtension::empty();
+            for &(variable, value) in variables {
+                extension.values.insert(variable, value.into());
+            }
+            let found = (0..3).filter(|&index| continues_in_output(&extension, index));
+            found.collect::<Vec<u16>>()
+        };
+        assert_eq!(outputs(&[(0, 1)]), [1]);
+        assert_eq!(outputs(&[(0, 0), (4, 2)]), [0, 2]);
+        // Redemption, and an input that is not a note
+        assert!(outputs(&[(0, -1), (4, 0)]).is_empty());
+        assert!(outputs(&[]).is_empty());
+    }
+
     proptest! {
         #[test]
         fn test_signature_roundtrip(signature in any::<Signature>()) {
