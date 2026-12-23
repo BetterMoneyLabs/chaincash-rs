@@ -1,4 +1,4 @@
-use std::{borrow::Cow, sync::Arc, time::Duration};
+use std::{borrow::Cow, future::Future, sync::Arc, time::Duration};
 
 use chaincash_offchain::{
     boxes::{Note, ReserveBoxSpec},
@@ -276,17 +276,11 @@ async fn note_scanner(
 ) -> Result<(), ScannerError> {
     let lookup_scan_ids: Vec<i32> = scan_ids.iter().chain(&reserve_scan_ids).copied().collect();
     loop {
-        let scan_boxes = get_all_scan_boxes(&scan_ids, &state).await.unwrap();
+        let scan_boxes = get_all_scan_boxes(&scan_ids, &state).await?;
         let mut box_index: Option<BoxIndex> = None;
         for scan_box in &scan_boxes {
             let box_id = scan_box.ergo_box.box_id();
-            if state
-                .store
-                .ergo_boxes()
-                .get_by_id(box_id)
-                .unwrap()
-                .is_some()
-            {
+            if state.store.ergo_boxes().get_by_id(box_id)?.is_some() {
                 info!("Skipping box {}", scan_box.ergo_box.box_id());
                 continue;
             }
@@ -311,7 +305,7 @@ async fn note_scanner(
             .await
             {
                 Ok(note) => {
-                    state.store.notes().add_note(&note).unwrap();
+                    state.store.notes().add_note(&note)?;
                 }
                 Err(e) => warn!(
                     "Filtered invalid note box id {} from scan, error {e:?}",
@@ -325,7 +319,24 @@ async fn note_scanner(
             .delete_not_in(scan_boxes.iter().map(|b| b.ergo_box.box_id()))?
             .into_iter()
             .for_each(|deleted| info!("Deleting box id: {deleted}"));
-        wait_scan_block(&state).await.unwrap();
+        wait_scan_block(&state).await?;
+    }
+}
+
+/// Delay before a scanner is started again after an error
+const RESTART_DELAY: Duration = Duration::from_secs(5);
+
+// A scanner only returns when it fails, for example when the node is restarted. Start it again then
+async fn keep_running<F, Fut>(name: &str, delay: Duration, mut scanner: F)
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<(), ScannerError>>,
+{
+    loop {
+        if let Err(e) = scanner().await {
+            warn!("{name} scanner failed, restarting it: {e}");
+        }
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -354,7 +365,48 @@ pub async fn start_scanner(state: Arc<ServerState>) -> Result<(), ScannerError> 
         //Rescan from block #1,318_639. This height can be increased later when chaincash is deployed
         let _ = state.node.endpoints().wallet()?.rescan(1_318_639).await;
     }
-    tokio::spawn(reserve_scanner(state.clone(), reserve_scans.clone()));
-    tokio::spawn(note_scanner(state.clone(), note_scans, reserve_scans));
+    let (reserve_state, reserve_scan_ids) = (state.clone(), reserve_scans.clone());
+    tokio::spawn(keep_running("Reserve", RESTART_DELAY, move || {
+        reserve_scanner(reserve_state.clone(), reserve_scan_ids.clone())
+    }));
+    tokio::spawn(keep_running("Note", RESTART_DELAY, move || {
+        note_scanner(state.clone(), note_scans.clone(), reserve_scans.clone())
+    }));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chaincash_store::ChainCashStore;
+    use ergo_client::node::NodeClient;
+
+    // Nothing listens on this port
+    const UNREACHABLE_NODE: &str = "http://127.0.0.1:1";
+
+    #[tokio::test]
+    async fn scanners_return_node_errors() {
+        let timeout = Duration::from_secs(5);
+        let node = NodeClient::from_url_str(UNREACHABLE_NODE, "hello".into(), timeout).unwrap();
+        let store = ChainCashStore::open_in_memory().unwrap();
+        let state = Arc::new(ServerState::new(node, "hello", store, vec![]).unwrap());
+
+        let reserves = reserve_scanner(state.clone(), vec![1]).await;
+        assert!(matches!(reserves, Err(ScannerError::NodeError(_))));
+        let notes = note_scanner(state, vec![2], vec![1]).await;
+        assert!(matches!(notes, Err(ScannerError::NodeError(_))));
+    }
+
+    #[tokio::test]
+    async fn failed_scanner_is_restarted() {
+        let (started, mut starts) = tokio::sync::mpsc::unbounded_channel();
+        let scanner = tokio::spawn(keep_running("Test", Duration::ZERO, move || {
+            started.send(()).unwrap();
+            async { Err(ScannerError::TransactionNotFound(TxId::zero())) }
+        }));
+        for _ in 0..3 {
+            starts.recv().await.unwrap();
+        }
+        scanner.abort();
+    }
 }
